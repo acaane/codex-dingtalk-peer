@@ -12,15 +12,13 @@ use serde_json::json;
 
 use crate::{
     agent_binding::Binding,
-    codex::{self, AgentLine},
+    codex::{self, AgentLine, CONTEXT_HEADER},
     readiness::Failure,
     room::Member,
     storage,
     task_view::TaskView,
     tasks,
 };
-
-const CONTEXT_HEADER: &str = "\n\n联调台随消息附上的房间记录";
 
 pub struct CoordinatorView {
     binding: Binding,
@@ -244,15 +242,7 @@ impl Render for CoordinatorView {
                 (false, _) => "本端 Agent",
             };
             let body = if message.own {
-                message
-                    .text
-                    .split_once(CONTEXT_HEADER)
-                    .or_else(|| {
-                        message
-                            .text
-                            .split_once("\n\n请结合本会话已有的总目标与以下联调检查点，")
-                    })
-                    .map_or(message.text.as_str(), |(text, _)| text)
+                codex::user_text(&message.text)
             } else {
                 &message.text
             };
@@ -271,16 +261,53 @@ impl Render for CoordinatorView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .px_4()
                     .py_2()
                     .child(Label::new(self.binding.label.clone()).text_sm())
+                    .gap_2()
                     .child(
-                        Button::new("refresh-agent")
-                            .label("刷新记录")
-                            .disabled(self.loading || self.waiting)
-                            .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("open-codex-desktop")
+                                    .label("在 Codex 中打开")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if let Err(error) =
+                                            codex::open_desktop(&view.binding.thread_id)
+                                        {
+                                            view.notice = Some(error.to_string().into());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-codex-resume")
+                                    .label("复制 CLI 命令")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            codex::resume_command(
+                                                &view.binding.project,
+                                                &view.binding.thread_id,
+                                            ),
+                                        ));
+                                        view.notice = Some(
+                                            "已复制，可粘贴到 PowerShell 打开当前会话。".into(),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("refresh-agent")
+                                    .label("刷新记录")
+                                    .disabled(self.loading || self.waiting)
+                                    .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
+                            ),
                     ),
             )
             .when(self.loading, |view| {
