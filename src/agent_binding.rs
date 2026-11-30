@@ -60,6 +60,14 @@ impl Binding {
         Ok(())
     }
 
+    pub async fn is_bound(directory: &Path, thread: &str) -> sqlx::Result<bool> {
+        let mut db = open_bindings(directory).await?;
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_bindings WHERE thread_id = ?1)")
+            .bind(thread)
+            .fetch_one(&mut db)
+            .await
+    }
+
     pub async fn ensure(directory: &Path, room_id: &str, project: &Path) -> io::Result<Self> {
         Self::create(
             directory,
