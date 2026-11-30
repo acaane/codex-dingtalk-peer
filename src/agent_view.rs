@@ -257,12 +257,18 @@ impl AgentView {
             _subscription: subscription,
         });
         self.status = None;
-        // Focus after the menu dismisses, so it cannot restore focus over the editor.
-        window.defer(cx, move |window, cx| {
-            input.update(cx, |input, cx| {
-                input.focus(window, cx);
-                input.select_all(window, cx);
-            });
+        // Focus after rendering the editor and removing the popup's focus target.
+        cx.on_next_frame(window, move |view, window, cx| {
+            if view
+                .rename
+                .as_ref()
+                .is_some_and(|rename| rename.title == input)
+            {
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            }
         });
         cx.notify();
     }
