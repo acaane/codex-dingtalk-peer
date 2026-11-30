@@ -295,6 +295,14 @@ pub fn rename_session(project: &Path, thread: &str, name: &str) -> io::Result<()
     AppServer::connect(project, LIST_TIMEOUT)?.set_name(thread, name)
 }
 
+pub fn delete_session(project: &Path, thread: &str) -> io::Result<()> {
+    let _turn = LocalTurn::begin(thread)
+        .map_err(|_| io::Error::other("该会话仍在处理消息，请等回复完成后再删除。"))?;
+    AppServer::connect(project, LIST_TIMEOUT)?
+        .call("thread/delete", json!({"threadId": thread}))?;
+    Ok(())
+}
+
 pub fn coordinator_name(project: &Path) -> String {
     let project_name = project
         .file_name()

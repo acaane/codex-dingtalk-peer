@@ -328,6 +328,78 @@ impl AgentView {
         }
     }
 
+    fn confirm_delete(
+        &mut self,
+        candidate: &codex::Candidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.rename.is_some() || self.new_title.is_some() {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let id = candidate.id.clone();
+        let label = candidate.label();
+        let short_id = id.rsplit('-').next().unwrap_or(&id);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "要永久删除这个 Codex 会话吗？",
+            Some(&format!(
+                "{label} · {short_id}\n删除后无法恢复会话和对话历史。"
+            )),
+            &[PromptButton::cancel("取消"), PromptButton::new("永久删除")],
+            cx,
+        );
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = if answer.await == Ok(1) {
+                let target = id.clone();
+                Some(
+                    cx.background_executor()
+                        .spawn(async move {
+                            let directory = storage::data_directory()?;
+                            // Another saved room may still use this session for replies or pending tasks.
+                            if Binding::is_bound(&directory, &target)
+                                .await
+                                .map_err(io::Error::other)?
+                            {
+                                return Err(io::Error::other(
+                                    "该会话仍绑定在联调房间中，请先在对应房间换绑。",
+                                ));
+                            }
+                            codex::delete_session(&project, &target)
+                        })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match result {
+                    Some(Ok(())) => {
+                        view.candidates.retain(|row| row.id != id);
+                        if view
+                            .history
+                            .as_ref()
+                            .is_some_and(|(thread, _)| thread == &id)
+                        {
+                            view.close_history(cx);
+                        }
+                        view.status = Some("已删除 Codex 会话".into());
+                    }
+                    Some(Err(error)) => view.status = Some(format!("无法删除会话。{error}").into()),
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_history(&mut self, candidate: &codex::Candidate, cx: &mut Context<Self>) {
         if let Some((id, handle)) = &self.history
             && id == &candidate.id
@@ -361,13 +433,19 @@ impl AgentView {
         let view = cx.weak_entity();
         let candidate = candidate.clone();
         move |menu, _, cx| {
-            let disabled = view.upgrade().is_none_or(|view| {
+            let state = view.upgrade();
+            let disabled = state.as_ref().is_none_or(|view| {
                 let view = view.read(cx);
                 view.busy || view.rename.is_some() || view.new_title.is_some()
             });
+            let current = state
+                .as_ref()
+                .and_then(|view| view.read(cx).saved.as_ref())
+                .is_some_and(|binding| binding.thread_id == candidate.id);
             let (rename_view, rename) = (view.clone(), candidate.clone());
             let (history_view, history) = (view.clone(), candidate.clone());
             let (open_view, id) = (view.clone(), candidate.id.clone());
+            let (delete_view, delete) = (view.clone(), candidate.clone());
             menu.item(PopupMenuItem::new("重命名").disabled(disabled).on_click(
                 move |_, window, cx| {
                     let _ =
@@ -391,6 +469,20 @@ impl AgentView {
                                 cx.notify();
                             });
                         }
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("删除会话")
+                    .disabled(disabled || current)
+                    .on_click(move |_, window, cx| {
+                        let _ = delete_view.update(cx, |_, cx| {
+                            // The menu restores its previous focus when it closes.
+                            cx.on_next_frame(window, {
+                                let delete = delete.clone();
+                                move |view, window, cx| view.confirm_delete(&delete, window, cx)
+                            });
+                        });
                     }),
             )
         }
@@ -429,12 +521,11 @@ impl AgentView {
                     }),
                 )
                 .child(Label::new(title).text_sm())
-                .context_menu(self.session_menu(candidate, cx))
                 .into_any_element(),
         };
         let bind = candidate.clone();
         div()
-            .id(("codex-candidate", index))
+            .id(SharedString::from(candidate.id.clone()))
             .flex()
             .flex_col()
             .gap_2()
@@ -476,6 +567,7 @@ impl AgentView {
                 })
                 .text_xs(),
             )
+            .context_menu(self.session_menu(candidate, cx))
     }
 
     fn bind(&mut self, candidate: &codex::Candidate, cx: &mut Context<Self>) {
