@@ -136,6 +136,7 @@ name = "ai-integration-desk"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "futures-lite",
  "getrandom 0.3.4",
  "gpui-kit",

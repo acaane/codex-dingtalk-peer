@@ -13,6 +13,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Local};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -22,7 +23,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
-pub const COORDINATOR_NAME: &str = "AI 联调台协调会话";
+const PROBE_INTRO: &str = "这是 AI 联调台的只读接单验证。";
+pub const CONTEXT_HEADER: &str = "\n\n联调台随消息附上的房间记录";
 
 // A room's readiness probe and its coordinator dialogue can share the same thread.
 static LOCAL_TURNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -58,24 +60,84 @@ impl Drop for LocalTurn<'_> {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub id: String,
     cwd: PathBuf,
-    name: Option<String>,
+    pub name: Option<String>,
     preview: String,
+    updated_at: Option<i64>,
 }
 
 impl Candidate {
     pub fn label(&self) -> String {
         let name = self.name.as_deref().filter(|name| !name.trim().is_empty());
-        let label = name.unwrap_or(&self.preview).trim();
-        let short: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        if short.is_empty() {
-            "未命名会话".into()
-        } else {
-            short.chars().take(46).collect()
-        }
+        name.map(str::to_owned)
+            .or_else(|| self.first_message())
+            .unwrap_or_else(|| "未命名会话".into())
     }
+
+    pub fn first_message(&self) -> Option<String> {
+        let preview = self.preview.trim();
+        (!preview.is_empty() && !preview.starts_with(PROBE_INTRO))
+            .then(|| compact_text(user_text(preview), 74))
+    }
+
+    pub fn updated(&self) -> Option<String> {
+        let time = DateTime::from_timestamp(self.updated_at?, 0)?.with_timezone(&Local);
+        Some(time.format("%Y-%m-%d %H:%M:%S").to_string())
+    }
+}
+
+fn compact_text(text: &str, limit: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let mut result: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+
+pub fn open_desktop(thread: &str) -> io::Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    if thread.len() != 36
+        || !thread
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+    {
+        return Err(io::Error::other("Codex 会话 ID 无效。"));
+    }
+    let url: Vec<u16> = format!("codex://threads/{thread}\0")
+        .encode_utf16()
+        .collect();
+    // Ask Windows to open this session with the registered Codex desktop app.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other("未能打开 Codex 桌面端，请检查本机安装。"));
+    }
+    Ok(())
+}
+
+pub fn resume_command(project: &str, thread: &str) -> String {
+    // PowerShell single-quoted arguments keep spaces and apostrophes in project paths literal.
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    format!(
+        "codex resume --sandbox read-only -C {} {}",
+        quote(project),
+        quote(thread)
+    )
 }
 
 #[derive(Deserialize)]
@@ -85,7 +147,7 @@ struct Page {
     next_cursor: Option<String>,
 }
 
-pub fn project_sessions(project: &Path) -> io::Result<Vec<Candidate>> {
+pub fn project_sessions(project: &Path, current: Option<&str>) -> io::Result<Vec<Candidate>> {
     let directory = project.canonicalize()?;
     let mut server = AppServer::connect(project, LIST_TIMEOUT)?;
 
@@ -111,14 +173,30 @@ pub fn project_sessions(project: &Path) -> io::Result<Vec<Candidate>> {
                 .into_iter()
                 .filter(|entry| entry.cwd.canonicalize().is_ok_and(|path| path == directory)),
         );
-        let Some(next) = page.next_cursor else {
-            return Ok(candidates);
-        };
+        let Some(next) = page.next_cursor else { break };
         if cursor.as_deref() == Some(&next) {
             return Err(io::Error::other("Codex 会话列表未能继续读取"));
         }
         cursor = Some(next);
     }
+
+    // Codex can read a named, empty thread by ID before it appears in thread/list.
+    if let Some(id) = current
+        && !candidates.iter().any(|candidate| candidate.id == id)
+        && let Ok(mut result) = server.call(
+            "thread/read",
+            json!({"threadId": id, "includeTurns": false}),
+        )
+        && let Ok(candidate) = serde_json::from_value::<Candidate>(result["thread"].take())
+        && candidate
+            .cwd
+            .canonicalize()
+            .is_ok_and(|path| path == directory)
+    {
+        let position = candidates.partition_point(|row| row.updated_at >= candidate.updated_at);
+        candidates.insert(position, candidate);
+    }
+    Ok(candidates)
 }
 
 fn executable() -> io::Result<PathBuf> {
@@ -162,7 +240,7 @@ fn executable() -> io::Result<PathBuf> {
 pub fn verify_session(project: &Path, thread: &str, challenge: Id) -> Result<Id, Failure> {
     let code = format!("PROBE-{}", URL_SAFE_NO_PAD.encode(challenge));
     let prompt = format!(
-        "这是 AI 联调台的只读接单验证。请不要读取文件、运行命令或调用工具。只原样回复以下一行（不要加引号）：{code}"
+        "{PROBE_INTRO}请不要读取文件、运行命令或调用工具。只原样回复以下一行（不要加引号）：{code}"
     );
     let answer = run_readonly(project, thread, &prompt, PROBE_TIMEOUT, None)?;
     if answer.trim() != code {
@@ -205,6 +283,45 @@ pub fn chat_with_coordinator(
 pub struct AgentLine {
     pub own: bool,
     pub text: String,
+}
+
+pub fn user_text(text: &str) -> &str {
+    text.split_once(CONTEXT_HEADER)
+        .or_else(|| text.split_once("\n\n请结合本会话已有的总目标与以下联调检查点，"))
+        .map_or(text, |(text, _)| text)
+}
+
+pub fn dialogue_preview(project: &Path, thread: &str) -> io::Result<Vec<String>> {
+    let turns = read_turns(project, thread)?;
+    let mut recent: Vec<_> = dialogue_lines(&turns)
+        .rev()
+        .take(4)
+        .map(|line| {
+            let (speaker, text) = if line.own {
+                ("发给 Agent", user_text(&line.text))
+            } else {
+                ("Agent", line.text.as_str())
+            };
+            format!("{speaker} · {}", compact_text(text, 140))
+        })
+        .collect();
+    recent.reverse();
+    Ok(recent)
+}
+
+pub fn rename_session(project: &Path, thread: &str, name: &str) -> io::Result<()> {
+    AppServer::connect(project, LIST_TIMEOUT)?.set_name(thread, name)
+}
+
+pub fn coordinator_name(project: &Path) -> String {
+    let project_name = project
+        .file_name()
+        .map(|name| compact_text(&name.to_string_lossy(), 40))
+        .unwrap_or_else(|| "工程".into());
+    format!(
+        "{project_name} · 联调 {}",
+        Local::now().format("%m-%d %H:%M:%S")
+    )
 }
 
 pub fn read_dialogue(project: &Path, thread: &str) -> io::Result<Vec<AgentLine>> {
@@ -258,9 +375,9 @@ fn dialogue_lines(turns: &[Value]) -> impl DoubleEndedIterator<Item = AgentLine>
                         .into_iter()
                         .flatten()
                         .any(|part| {
-                            part["text"].as_str().is_some_and(|text| {
-                                text.starts_with("这是 AI 联调台的只读接单验证。")
-                            })
+                            part["text"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with(PROBE_INTRO))
                         })
             })
         })
@@ -383,7 +500,7 @@ impl AppServer {
         Ok(server)
     }
 
-    pub fn create_coordinator(&mut self, project: &Path) -> io::Result<String> {
+    pub fn create_coordinator(&mut self, project: &Path, name: &str) -> io::Result<String> {
         let started = self.call(
             "thread/start",
             json!({"cwd": project, "ephemeral": false, "sandbox": "read-only"}),
@@ -393,12 +510,13 @@ impl AppServer {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| io::Error::other("Codex 未返回新会话编号"))?;
         // Naming persists the empty session so it can be resumed before its first turn.
-        self.call(
-            "thread/name/set",
-            json!({"threadId": id, "name": COORDINATOR_NAME}),
-        )
-        .map_err(io::Error::other)?;
+        self.set_name(id, name).map_err(io::Error::other)?;
         Ok(id.to_owned())
+    }
+
+    fn set_name(&mut self, thread: &str, name: &str) -> io::Result<()> {
+        self.call("thread/name/set", json!({"threadId": thread, "name": name}))?;
+        Ok(())
     }
 
     fn send(&mut self, message: Value) -> io::Result<()> {

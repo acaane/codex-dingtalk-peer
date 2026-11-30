@@ -50,16 +50,39 @@ impl Binding {
         transaction.commit().await
     }
 
-    pub async fn ensure(directory: &Path, room_id: &str, project: &Path) -> io::Result<Self> {
-        Self::create(directory, room_id, project, None).await
+    pub async fn rename_saved(directory: &Path, thread: &str, title: &str) -> sqlx::Result<()> {
+        let mut db = open_bindings(directory).await?;
+        sqlx::query("UPDATE agent_bindings SET label = ?1 WHERE thread_id = ?2")
+            .bind(title)
+            .bind(thread)
+            .execute(&mut db)
+            .await?;
+        Ok(())
     }
 
-    pub async fn replace(&self, directory: &Path, room_id: &str) -> io::Result<Self> {
+    pub async fn ensure(directory: &Path, room_id: &str, project: &Path) -> io::Result<Self> {
+        Self::create(
+            directory,
+            room_id,
+            project,
+            None,
+            codex::coordinator_name(project),
+        )
+        .await
+    }
+
+    pub async fn replace(
+        &self,
+        directory: &Path,
+        room_id: &str,
+        title: String,
+    ) -> io::Result<Self> {
         Self::create(
             directory,
             room_id,
             Path::new(&self.project),
             Some(&self.thread_id),
+            title,
         )
         .await
     }
@@ -69,6 +92,7 @@ impl Binding {
         room_id: &str,
         project: &Path,
         replacing: Option<&str>,
+        label: String,
     ) -> io::Result<Self> {
         let canonical = project.canonicalize()?;
         let to_store = project.to_string_lossy().into_owned();
@@ -118,7 +142,7 @@ impl Binding {
             ));
         }
 
-        let thread_id = match codex.create_coordinator(project) {
+        let thread_id = match codex.create_coordinator(project, &label) {
             Ok(id) => id,
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 clear_creation(&mut db, room_id, &request)
@@ -135,7 +159,7 @@ impl Binding {
         let saved = Self {
             project: to_store,
             thread_id,
-            label: codex::COORDINATOR_NAME.into(),
+            label,
         };
         let mut transaction = db.begin().await.map_err(io::Error::other)?;
         // A manual binding saved in another window can supersede this request.
