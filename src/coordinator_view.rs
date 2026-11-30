@@ -10,53 +10,90 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use serde_json::json;
 
-use crate::{agent_binding::Binding, codex, readiness::Failure, task_view::TaskView, tasks};
+use crate::{
+    agent_binding::Binding,
+    codex::{self, AgentLine},
+    readiness::Failure,
+    room::Member,
+    task_view::TaskView,
+    tasks,
+};
 
 pub struct CoordinatorView {
     binding: Binding,
+    member: Member,
     tasks: Entity<TaskView>,
     input: Entity<TextareaState>,
-    exchanges: Rc<Vec<(String, String)>>,
+    messages: Rc<Vec<AgentLine>>,
     list: ListState,
     waiting: bool,
+    loading: bool,
     notice: Option<SharedString>,
 }
 
 impl CoordinatorView {
     pub fn new(
         binding: Binding,
+        member: Member,
         tasks: Entity<TaskView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(240.));
         list.set_follow_mode(FollowMode::Tail);
-        Self {
+        let mut view = Self {
             binding,
+            member,
             tasks,
             input: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(3)
                     .placeholder("给主协调 Agent 发消息")
             }),
-            exchanges: Rc::new(Vec::new()),
+            messages: Rc::new(Vec::new()),
             list,
             waiting: false,
+            loading: false,
             notice: None,
+        };
+        view.reload(cx);
+        view
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.waiting {
+            return;
         }
-    }
-
-    pub fn matches(&self, binding: &Binding) -> bool {
-        self.binding.thread_id == binding.thread_id && self.binding.project == binding.project
-    }
-
-    pub fn waiting(&self) -> bool {
-        self.waiting
+        self.loading = true;
+        self.notice = None;
+        let binding = self.binding.clone();
+        let load = cx.background_executor().spawn(async move {
+            codex::read_dialogue(Path::new(&binding.project), &binding.thread_id)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            let _ = this.update(cx, |view, cx| {
+                view.loading = false;
+                match result {
+                    Ok(lines) => {
+                        view.list.reset(lines.len());
+                        view.messages = Rc::new(lines);
+                        view.list.set_follow_mode(FollowMode::Tail);
+                    }
+                    Err(error) => {
+                        view.notice = Some(format!("暂时无法读取会话记录。{error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        if self.waiting || text.is_empty() {
+        if self.waiting || self.loading || self.member != Member::Host || text.is_empty() {
             return;
         }
         let prompt = dialogue_prompt(&text, self.tasks.read(cx).latest());
@@ -72,9 +109,15 @@ impl CoordinatorView {
                 view.waiting = false;
                 match answer {
                     Ok(answer) => {
-                        let end = view.exchanges.len() * 2;
+                        let end = view.messages.len();
                         view.list.splice(end..end, 2);
-                        Rc::make_mut(&mut view.exchanges).push((text, answer));
+                        Rc::make_mut(&mut view.messages).extend([
+                            AgentLine { own: true, text },
+                            AgentLine {
+                                own: false,
+                                text: answer,
+                            },
+                        ]);
                         view.list.set_follow_mode(FollowMode::Tail);
                         view.input
                             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -123,18 +166,27 @@ fn dialogue_prompt(text: &str, task: Option<&tasks::Task>) -> String {
 
 impl Render for CoordinatorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let exchanges = self.exchanges.clone();
+        let messages = self.messages.clone();
+        let member = self.member;
         let history = list(self.list.clone(), move |index, _, cx| {
-            let (input, answer) = &exchanges[index / 2];
-            let (body, sender, own) = if index % 2 == 0 {
-                (input, "我", true)
+            let message = &messages[index];
+            let sender = match (message.own, member) {
+                (true, Member::Host) => "我",
+                (true, Member::Guest) => "发给本端 Agent",
+                (false, _) => "本端 Agent",
+            };
+            let body = if message.own {
+                message
+                    .text
+                    .split_once("\n\n请结合本会话已有的总目标与以下联调检查点，")
+                    .map_or(message.text.as_str(), |(text, _)| text)
             } else {
-                (answer, "主协调 Agent", false)
+                &message.text
             };
             crate::ui::message_row(
                 index as i64,
-                own,
-                Label::new(body.clone()).text_sm(),
+                message.own,
+                Label::new(body.to_owned()).text_sm(),
                 sender,
                 cx,
             )
@@ -145,41 +197,57 @@ impl Render for CoordinatorView {
             .flex_col()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .px_4()
                     .py_2()
-                    .child(Label::new(format!("主协调 Agent · {}", self.binding.label)).text_sm()),
-            )
-            .child(history.flex_1().min_h_0())
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .child(Label::new(self.binding.label.clone()).text_sm())
                     .child(
-                        Textarea::new(&self.input)
-                            .aria_label("主协调对话消息")
-                            .disabled(self.waiting),
-                    )
-                    .when(self.waiting, |view| {
-                        view.child(Label::new("主协调 Agent 正在回复").text_sm())
-                    })
-                    .when_some(self.notice.clone(), |view, notice| {
-                        view.child(Label::new(notice).text_sm())
-                    })
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("send-coordinator-message")
-                                .label("发送")
-                                .primary()
-                                .disabled(self.waiting)
-                                .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
-                        ),
+                        Button::new("refresh-agent")
+                            .label("刷新记录")
+                            .disabled(self.loading || self.waiting)
+                            .on_click(cx.listener(|view, _, _, cx| view.reload(cx))),
                     ),
             )
+            .when(self.loading, |view| {
+                view.child(div().px_4().child(Label::new("正在读取会话记录").text_sm()))
+            })
+            .when_some(self.notice.clone(), |view, notice| {
+                view.child(div().px_4().child(Label::new(notice).text_sm()))
+            })
+            .child(history.flex_1().min_h_0())
+            .when(self.member == Member::Host, |view| {
+                view.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_4()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(
+                            Textarea::new(&self.input)
+                                .aria_label("主协调对话消息")
+                                .disabled(self.waiting || self.loading),
+                        )
+                        .when(self.waiting, |view| {
+                            view.child(Label::new("主协调 Agent 正在回复").text_sm())
+                        })
+                        .child(
+                            div().flex().justify_end().child(
+                                Button::new("send-coordinator-message")
+                                    .label("发送")
+                                    .primary()
+                                    .disabled(self.waiting || self.loading)
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| view.send(window, cx)),
+                                    ),
+                            ),
+                        ),
+                )
+            })
     }
 }

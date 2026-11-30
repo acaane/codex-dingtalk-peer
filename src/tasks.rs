@@ -1,5 +1,6 @@
 use std::{io, path::Path};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
@@ -144,6 +145,32 @@ pub struct Update {
     pub acknowledged: Option<Id>,
     pub grant: Option<Grant>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub(crate) timeline: Vec<String>,
+}
+
+fn timeline_message(task: &Task) -> String {
+    let id = URL_SAFE_NO_PAD.encode(task.id);
+    let title = match task.phase {
+        Phase::Waiting => "已派单".into(),
+        Phase::Running => "接入端已接单".into(),
+        _ => task.phase.label(),
+    };
+    let details = match &task.phase {
+        Phase::Waiting => Some(task.goal.as_str()),
+        Phase::Completed(report) => Some(report.as_str()),
+        _ => None,
+    };
+    let mut message = format!("{title} · {}", &id[..8]);
+    if let Some(details) = details {
+        message.push('\n');
+        let mut characters = details.chars();
+        message.extend(characters.by_ref().take(400));
+        if characters.next().is_some() {
+            message.push_str("…（完整内容见联调任务）");
+        }
+    }
+    message
 }
 
 #[derive(Serialize, Deserialize)]
@@ -241,6 +268,7 @@ pub async fn apply(
             Phase::Expired
         };
         save(db, record).await?;
+        update.timeline.push(timeline_message(&record.task));
     }
     if let Some(record) = latest.as_mut().filter(|record| {
         record.task.phase == Phase::Waiting
@@ -248,6 +276,7 @@ pub async fn apply(
     }) {
         record.task.phase = Phase::BindingChanged;
         save(db, record).await?;
+        update.timeline.push(timeline_message(&record.task));
     }
     match action {
         Some(Action::Submit(Submission { id, goal, minutes })) if role == Member::Host => {
@@ -284,6 +313,7 @@ pub async fn apply(
                     attempt: None,
                 };
                 save(db, &record).await?;
+                update.timeline.push(timeline_message(&record.task));
                 latest = Some(record);
                 update.acknowledged = Some(id);
             } else {
@@ -328,6 +358,7 @@ pub async fn apply(
                     record.task.phase = Phase::Running;
                     record.attempt = Some(attempt);
                     save(db, record).await?;
+                    update.timeline.push(timeline_message(&record.task));
                 }
                 // A repeated claim can recover its acknowledgement. A new process has a different attempt.
                 if record.attempt == Some(attempt) {
@@ -353,6 +384,7 @@ pub async fn apply(
                         Err(reason) => Phase::Failed(reason),
                     };
                     save(db, &record).await?;
+                    update.timeline.push(timeline_message(&record.task));
                     if latest
                         .as_ref()
                         .is_some_and(|latest| latest.task.id == report.id)

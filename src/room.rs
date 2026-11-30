@@ -69,6 +69,8 @@ pub struct RoomMessage {
     pub time: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_notice: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -679,14 +681,38 @@ impl ServerRoom {
                     let Ok(timestamp) = now() else {
                         return Reply::Rejected("主机系统时间异常".into());
                     };
-                    match block_on(tasks::apply(
-                        &mut self.store,
-                        role,
-                        task.action,
-                        self.readiness.verified_bindings(),
-                        advertised.or(task.binding),
-                        timestamp,
-                    )) {
+                    let bindings = self.readiness.verified_bindings();
+                    match block_on(async {
+                        // Publish the timeline messages with the task transition, before acknowledging it.
+                        let mut transaction = self.store.begin().await.map_err(other)?;
+                        let mut update = tasks::apply(
+                            &mut transaction,
+                            role,
+                            task.action,
+                            bindings,
+                            advertised.or(task.binding),
+                            timestamp,
+                        )
+                        .await?;
+                        for body in update.timeline.drain(..) {
+                            let request_id = random::<16>()?;
+                            let message = sqlx::query(
+                                "INSERT INTO room_messages (author, request_id, body) VALUES (0, ?1, ?2)",
+                            )
+                            .bind(request_id.as_slice())
+                            .bind(body)
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(other)?;
+                            sqlx::query("INSERT INTO room_task_messages (message_id) VALUES (?1)")
+                                .bind(message.last_insert_rowid())
+                                .execute(&mut *transaction)
+                                .await
+                                .map_err(other)?;
+                        }
+                        transaction.commit().await.map_err(other)?;
+                        Ok::<_, io::Error>(update)
+                    }) {
                         Ok(update) => Some(update),
                         Err(_) => return Reply::Rejected("主机暂时无法保存或读取任务".into()),
                     }
@@ -802,6 +828,9 @@ async fn open_room(path: &Path) -> sqlx::Result<SqliteConnection> {
     )
     .execute(&mut store)
     .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS room_task_messages (message_id INTEGER PRIMARY KEY)")
+        .execute(&mut store)
+        .await?;
     room_files::initialize(&mut store).await?;
     tasks::initialize(&mut store).await?;
     Ok(store)
@@ -838,12 +867,14 @@ async fn exchange_room(
     } else {
         false
     };
-    let rows = sqlx::query_as::<_, (i64, i64, String, String, Option<String>, Option<u32>)>(
+    let rows = sqlx::query_as::<_, (i64, i64, String, String, Option<String>, Option<u32>, bool)>(
         "SELECT id, author, body, strftime('%Y-%m-%d %H:%M', sent_at, 'unixepoch', 'localtime'),
              COALESCE(room_file_streams.name, room_files.name),
-             COALESCE(room_file_streams.size, length(room_files.data))
+             COALESCE(room_file_streams.size, length(room_files.data)),
+             room_task_messages.message_id IS NOT NULL
          FROM room_messages LEFT JOIN room_files ON room_files.message_id = room_messages.id
          LEFT JOIN room_file_streams ON room_file_streams.message_id = room_messages.id
+         LEFT JOIN room_task_messages ON room_task_messages.message_id = room_messages.id
          WHERE id > ?1 ORDER BY id LIMIT 8",
     )
     .bind(after)
@@ -852,17 +883,20 @@ async fn exchange_room(
     transaction.commit().await?;
     let messages = rows
         .into_iter()
-        .map(|(id, author, body, time, name, size)| RoomMessage {
-            id,
-            author: if author == 0 {
-                Member::Host
-            } else {
-                Member::Guest
+        .map(
+            |(id, author, body, time, name, size, task_notice)| RoomMessage {
+                id,
+                author: if author == 0 {
+                    Member::Host
+                } else {
+                    Member::Guest
+                },
+                body,
+                time,
+                file: name.zip(size).map(|(name, size)| FileInfo { name, size }),
+                task_notice,
             },
-            body,
-            time,
-            file: name.zip(size).map(|(name, size)| FileInfo { name, size }),
-        })
+        )
         .collect();
     Ok((messages, confirmed))
 }
