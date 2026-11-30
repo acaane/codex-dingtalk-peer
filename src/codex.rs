@@ -77,7 +77,7 @@ impl Candidate {
             .unwrap_or_else(|| "未命名会话".into())
     }
 
-    pub fn first_message(&self) -> Option<String> {
+    fn first_message(&self) -> Option<String> {
         let preview = self.preview.trim();
         (!preview.is_empty() && !preview.starts_with(PROBE_INTRO))
             .then(|| compact_text(user_text(preview), 74))
@@ -289,24 +289,6 @@ pub fn user_text(text: &str) -> &str {
     text.split_once(CONTEXT_HEADER)
         .or_else(|| text.split_once("\n\n请结合本会话已有的总目标与以下联调检查点，"))
         .map_or(text, |(text, _)| text)
-}
-
-pub fn dialogue_preview(project: &Path, thread: &str) -> io::Result<Vec<String>> {
-    let turns = read_turns(project, thread)?;
-    let mut recent: Vec<_> = dialogue_lines(&turns)
-        .rev()
-        .take(4)
-        .map(|line| {
-            let (speaker, text) = if line.own {
-                ("发给 Agent", user_text(&line.text))
-            } else {
-                ("Agent", line.text.as_str())
-            };
-            format!("{speaker} · {}", compact_text(text, 140))
-        })
-        .collect();
-    recent.reverse();
-    Ok(recent)
 }
 
 pub fn rename_session(project: &Path, thread: &str, name: &str) -> io::Result<()> {

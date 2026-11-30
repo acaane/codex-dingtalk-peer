@@ -138,7 +138,7 @@ impl Binding {
         transaction.commit().await.map_err(io::Error::other)?;
         if reserved.rows_affected() == 0 {
             return Err(io::Error::other(
-                "本轮已有创建请求。请稍后再试，或选择已有会话恢复绑定。",
+                "本轮已有创建请求。请稍后再试，或从「会话列表」恢复绑定。",
             ));
         }
 
@@ -152,7 +152,7 @@ impl Binding {
             }
             Err(error) => {
                 return Err(io::Error::other(format!(
-                    "创建回执待核实。可通过「选择已有会话」恢复绑定。{error}"
+                    "创建回执待核实。可从「会话列表」恢复绑定。{error}"
                 )));
             }
         };

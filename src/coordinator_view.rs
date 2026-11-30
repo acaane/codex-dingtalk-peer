@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::{io, path::Path, rc::Rc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gpui_kit::component::{
@@ -23,8 +23,8 @@ use crate::{
 pub struct CoordinatorView {
     binding: Binding,
     member: Member,
-    tasks: Entity<TaskView>,
-    input: Entity<TextareaState>,
+    tasks: Option<Entity<TaskView>>,
+    input: Option<Entity<TextareaState>>,
     messages: Rc<Vec<AgentLine>>,
     list: ListState,
     waiting: bool,
@@ -35,10 +35,37 @@ pub struct CoordinatorView {
 }
 
 impl CoordinatorView {
-    pub fn new(
+    pub fn open(
         binding: Binding,
         member: Member,
-        tasks: Entity<TaskView>,
+        tasks: Option<Entity<TaskView>>,
+        title: &str,
+        cx: &mut App,
+    ) -> io::Result<AnyWindowHandle> {
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.to_owned().into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(680.), px(580.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(420.), px(320.))),
+            ..Default::default()
+        };
+        open_window(options, cx, |window, cx| {
+            cx.new(|cx| Self::new(binding, member, tasks, window, cx))
+        })
+        .map(|(handle, _)| handle)
+        .map_err(io::Error::other)
+    }
+
+    fn new(
+        binding: Binding,
+        member: Member,
+        tasks: Option<Entity<TaskView>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -47,12 +74,14 @@ impl CoordinatorView {
         let mut view = Self {
             binding,
             member,
-            tasks,
-            input: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(3)
-                    .placeholder("给主协调 Agent 发消息")
+            input: tasks.as_ref().map(|_| {
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(3)
+                        .placeholder("给主协调 Agent 发消息")
+                })
             }),
+            tasks,
             messages: Rc::new(Vec::new()),
             list,
             waiting: false,
@@ -97,11 +126,14 @@ impl CoordinatorView {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_owned();
-        if self.waiting || self.loading || self.member != Member::Host || text.is_empty() {
+        let (Some(input), Some(tasks)) = (self.input.clone(), &self.tasks) else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_owned();
+        if self.waiting || self.loading || text.is_empty() {
             return;
         }
-        let tasks = self.tasks.read(cx);
+        let tasks = tasks.read(cx);
         let room_id = tasks.room_id().to_owned();
         let checkpoint = tasks.latest().map(checkpoint_json);
         let included_checkpoint = checkpoint
@@ -142,8 +174,7 @@ impl CoordinatorView {
                             },
                         ]);
                         view.list.set_follow_mode(FollowMode::Tail);
-                        view.input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
                     }
                     Err(failure) => {
                         let reason = match failure {
@@ -316,8 +347,12 @@ impl Render for CoordinatorView {
             .when_some(self.notice.clone(), |view, notice| {
                 view.child(div().px_4().child(Label::new(notice).text_sm()))
             })
+            .when(
+                !self.loading && self.notice.is_none() && self.messages.is_empty(),
+                |view| view.child(div().px_4().child(Label::new("暂无对话消息").text_sm())),
+            )
             .child(history.flex_1().min_h_0())
-            .when(self.member == Member::Host, |view| {
+            .when_some(self.input.as_ref(), |view, input| {
                 view.child(
                     div()
                         .flex_none()
@@ -329,7 +364,7 @@ impl Render for CoordinatorView {
                         .border_color(cx.theme().border)
                         .bg(cx.theme().background)
                         .child(
-                            Textarea::new(&self.input)
+                            Textarea::new(input)
                                 .aria_label("主协调对话消息")
                                 .disabled(self.waiting || self.loading),
                         )
