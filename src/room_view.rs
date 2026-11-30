@@ -37,6 +37,7 @@ pub struct RoomView {
     connecting: bool,
     notice: Option<SharedString>,
     active: Option<ActiveRoom>,
+    agent_window: Option<AnyWindowHandle>,
     sync: Option<Task<()>>,
 }
 
@@ -57,7 +58,6 @@ struct ActiveRoom {
     client: RoomClient,
     agent: Entity<AgentView>,
     tasks: Entity<TaskView>,
-    coordinator: Option<Entity<CoordinatorView>>,
     files: Entity<FileView>,
     readiness: Option<readiness::Update>,
     probe: Option<LocalProbe>,
@@ -78,7 +78,6 @@ enum Panel {
     Chat,
     Agent,
     Tasks,
-    Coordinator,
 }
 
 struct LocalProbe {
@@ -90,32 +89,6 @@ struct LocalProbe {
 }
 
 impl ActiveRoom {
-    fn open_coordination(&mut self, window: &mut Window, cx: &mut Context<RoomView>) {
-        if let Some(binding) = self
-            .agent
-            .read(cx)
-            .binding()
-            .flatten()
-            .filter(|_| self.member == Member::Host)
-            .cloned()
-        {
-            if self
-                .coordinator
-                .as_ref()
-                .is_none_or(|view| !view.read(cx).matches(&binding))
-            {
-                self.coordinator = Some(
-                    cx.new(|cx| CoordinatorView::new(binding, self.tasks.clone(), window, cx)),
-                );
-            }
-            self.panel = Panel::Coordinator;
-        } else {
-            self.panel = Panel::Tasks;
-        }
-        self.show_options = false;
-        cx.notify();
-    }
-
     fn readiness_request(&mut self, cx: &App) -> Option<readiness::Request> {
         let binding = self
             .agent
@@ -145,20 +118,15 @@ impl ActiveRoom {
     }
 
     fn start_probe(&mut self, challenge: Id, cx: &mut Context<RoomView>) {
-        if self
-            .coordinator
-            .as_ref()
-            .is_some_and(|view| view.read(cx).waiting())
-        {
-            return;
-        }
         let Some(probe) = self.probe.as_mut().filter(|probe| !probe.started) else {
             return;
         };
         let Some(binding) = self.agent.read(cx).binding().flatten().cloned() else {
             return;
         };
-        if probe.binding != Some(binding.fingerprint()) {
+        if probe.binding != Some(binding.fingerprint())
+            || codex::local_turn_in_progress(&binding.thread_id)
+        {
             return;
         }
         probe.started = true;
@@ -199,6 +167,7 @@ fn readiness_label(member: Member, status: Status) -> String {
 
 impl RoomView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(Self::close_agent_window).detach();
         let addresses = room::private_addresses().unwrap_or_default();
         let selected = (addresses.len() == 1).then(|| addresses[0]);
         Self {
@@ -223,7 +192,50 @@ impl RoomView {
             connecting: false,
             notice: None,
             active: None,
+            agent_window: None,
             sync: None,
+        }
+    }
+
+    fn open_agent_window(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = &self.active else { return };
+        let Some(binding) = room.agent.read(cx).binding().flatten().cloned() else {
+            return;
+        };
+        if let Some(handle) = self.agent_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let member = room.member;
+        let tasks = room.tasks.clone();
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("我的 Agent".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(680.), px(580.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(420.), px(320.))),
+            ..Default::default()
+        };
+        match open_window(options, cx, |window, cx| {
+            cx.new(|cx| CoordinatorView::new(binding, member, tasks, window, cx))
+        }) {
+            Ok((handle, _)) => self.agent_window = Some(handle),
+            Err(error) => self.notice = Some(format!("无法打开 Agent 窗口。{error}").into()),
+        }
+        cx.notify();
+    }
+
+    fn close_agent_window(&mut self, cx: &mut App) {
+        if let Some(handle) = self.agent_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 
@@ -344,7 +356,6 @@ impl RoomView {
             client: connection.client,
             agent,
             tasks,
-            coordinator: None,
             files,
             readiness: None,
             probe: None,
@@ -691,6 +702,20 @@ impl RoomView {
         let files = room.files.clone();
         let history = list(room.list.clone(), move |index, _, cx| {
             let message = &messages[index];
+            if message.task_notice {
+                return div()
+                    .id(("room-task-notice", message.id as usize))
+                    .flex()
+                    .justify_center()
+                    .px_6()
+                    .py_2()
+                    .child(
+                        Label::new(message.body.clone())
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .into_any_element();
+            }
             let content = if let Some(file) = &message.file {
                 attachment_card(&files, message.id, file, cx).into_any_element()
             } else {
@@ -717,7 +742,6 @@ impl RoomView {
         };
         let agent = room.agent.read(cx);
         let bound = agent.binding().flatten().is_some();
-        let can_chat_with_coordinator = bound && member == Member::Host;
         let chat = room.panel == Panel::Chat;
         let ready = room.connected
             && room.readiness.is_some_and(|update| {
@@ -769,50 +793,33 @@ impl RoomView {
                     )
                 })
                 .when(
-                    chat && (task_status.is_some() || can_chat_with_coordinator),
+                    chat && (task_status.is_some() || (ready && member == Member::Host)),
                     |view| {
                         view.child(
                             Button::new("room-task-panel")
                                 .label(if task_status.is_some() {
                                     "联调任务"
                                 } else {
-                                    "主协调对话"
+                                    "发起联调"
                                 })
                                 .primary()
-                                .on_click(cx.listener(|view, _, window, cx| {
+                                .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(room) = view.active.as_mut() {
-                                        room.open_coordination(window, cx);
+                                        room.panel = Panel::Tasks;
+                                        room.show_options = false;
+                                        cx.notify();
                                     }
                                 })),
                         )
                     },
                 )
-                .when(room.panel == Panel::Coordinator, |view| {
+                .when(bound && room.panel != Panel::Agent, |view| {
                     view.child(
-                        Button::new("show-coordinator-tasks")
-                            .label("派单与记录")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(room) = view.active.as_mut() {
-                                    room.panel = Panel::Tasks;
-                                    cx.notify();
-                                }
-                            })),
+                        Button::new("open-my-agent")
+                            .label("我的 Agent")
+                            .on_click(cx.listener(|view, _, _, cx| view.open_agent_window(cx))),
                     )
                 })
-                .when(
-                    room.panel == Panel::Tasks && can_chat_with_coordinator,
-                    |view| {
-                        view.child(
-                            Button::new("show-coordinator-chat")
-                                .label("主协调对话")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(room) = view.active.as_mut() {
-                                        room.open_coordination(window, cx);
-                                    }
-                                })),
-                        )
-                    },
-                )
                 .when(chat, |view| {
                     view.child(
                         Button::new("room-options")
@@ -845,6 +852,7 @@ impl RoomView {
                 Button::new("codex-agent")
                     .label("会话设置")
                     .on_click(cx.listener(|view, _, _, cx| {
+                        view.close_agent_window(cx);
                         if let Some(room) = view.active.as_mut() {
                             room.panel = Panel::Agent;
                             room.show_options = false;
@@ -856,6 +864,7 @@ impl RoomView {
                 Button::new("leave-room")
                     .label("离开房间")
                     .on_click(cx.listener(|view, _, window, cx| {
+                        view.close_agent_window(cx);
                         view.sync = None;
                         view.active = None;
                         view.notice = None;
@@ -930,7 +939,6 @@ impl RoomView {
             Panel::Chat => None,
             Panel::Agent => Some(room.agent.clone().into_any_element()),
             Panel::Tasks => Some(room.tasks.clone().into_any_element()),
-            Panel::Coordinator => room.coordinator.clone().map(IntoElement::into_any_element),
         };
         if let Some(panel) = panel {
             return div()
