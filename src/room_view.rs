@@ -336,7 +336,7 @@ impl RoomView {
         };
         let list = ListState::new(0, ListAlignment::Bottom, px(240.));
         list.set_follow_mode(FollowMode::Tail);
-        let agent = cx.new(|cx| AgentView::new(connection.room_id.clone(), cx));
+        let agent = cx.new(|cx| AgentView::new(connection.room_id.clone(), member, cx));
         cx.observe(&agent, |_, _, cx| cx.notify()).detach();
         let files =
             cx.new(|cx| FileView::new(connection.client.clone(), connection.room_id.clone(), cx));
@@ -797,14 +797,11 @@ impl RoomView {
                     |view| {
                         view.child(
                             Button::new("room-task-panel")
-                                .label(if task_status.is_some() {
-                                    "联调任务"
-                                } else {
-                                    "发起联调"
-                                })
+                                .label("联调任务")
                                 .primary()
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(room) = view.active.as_mut() {
+                                        room.tasks.update(cx, |tasks, cx| tasks.show_summary(cx));
                                         room.panel = Panel::Tasks;
                                         room.show_options = false;
                                         cx.notify();
@@ -850,7 +847,11 @@ impl RoomView {
             .bg(background)
             .child(
                 Button::new("codex-agent")
-                    .label("会话设置")
+                    .label(if member == Member::Host && bound {
+                        "更换主协调 Agent"
+                    } else {
+                        "会话设置"
+                    })
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.close_agent_window(cx);
                         if let Some(room) = view.active.as_mut() {

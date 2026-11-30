@@ -56,6 +56,7 @@ pub struct TaskView {
     latest: Option<RoomTask>,
     history: Option<HistoryPanel>,
     checkpoint: Option<CheckpointPanel>,
+    composing: bool,
     show_options: bool,
     pending: Option<Submission>,
     binding: Option<Secret>,
@@ -84,12 +85,13 @@ impl TaskView {
             goal: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(4)
-                    .placeholder("填写接入端需要核对的目标")
+                    .placeholder("填写要派给接入端 Agent 的任务目标")
             }),
             minutes: 5,
             latest: None,
             history: None,
             checkpoint: None,
+            composing: false,
             show_options: false,
             pending: None,
             binding: None,
@@ -112,6 +114,17 @@ impl TaskView {
 
     pub fn current_status(&self) -> Option<String> {
         self.latest.as_ref().map(|task| task.phase.label())
+    }
+
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    pub fn show_summary(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_none() && self.composing {
+            self.composing = false;
+            cx.notify();
+        }
     }
 
     pub fn latest(&self) -> Option<&RoomTask> {
@@ -346,6 +359,8 @@ impl TaskView {
                 .is_some_and(|pending| pending.id == id)
             {
                 self.pending = None;
+                self.composing = false;
+                self.show_options = false;
                 self.notice = None;
                 self.goal
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -669,35 +684,58 @@ impl Render for TaskView {
             .when(!self.connected, |view| {
                 view.child(Label::new("正在等待房间连接").text_sm())
             })
-            .when_some(self.latest.as_ref(), task_details)
-            .when(
-                self.member == Member::Guest && self.latest.is_none(),
-                |view| view.child(Label::new("等待主协调端发起联调").text_sm()),
-            )
-            .when(self.member == Member::Host, |view| {
-                view.when(!self.ready, |view| {
-                    view.child(Label::new("双方接单验证通过后可发起联调").text_sm())
-                })
-                .child(
-                    Textarea::new(&self.goal)
-                        .aria_label("联调目标")
-                        .disabled(self.pending.is_some()),
+            .when(!self.composing, |view| {
+                view.when_some(self.latest.as_ref(), task_details)
+                    .when(self.latest.is_none(), |view| {
+                        view.child(Label::new("房间暂无联调任务").text_sm())
+                    })
+            })
+            .when(self.member == Member::Host && !self.composing, |view| {
+                view.child(
+                    div().flex().child(
+                        Button::new("new-room-task")
+                            .label("新建派单")
+                            .primary()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.composing = true;
+                                view.show_options = false;
+                                view.notice = None;
+                                cx.notify();
+                            })),
+                    ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("submit-room-task")
-                                .label("开始联调")
-                                .primary()
-                                .disabled(!self.can_submit())
-                                .on_click(cx.listener(|view, _, _, cx| view.submit(cx))),
-                        )
-                        .child(Label::new(format!("只读 · {} 分钟", self.minutes)).text_sm()),
-                )
+            })
+            .when(self.composing, |view| {
+                view.child(Label::new("新建派单"))
+                    .when(!self.ready, |view| {
+                        view.child(Label::new("双方接单验证通过后可派单").text_sm())
+                    })
+                    .child(
+                        Textarea::new(&self.goal)
+                            .aria_label("接入端任务目标")
+                            .disabled(self.pending.is_some()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("submit-room-task")
+                                    .label("派给接入端 Agent")
+                                    .primary()
+                                    .disabled(!self.can_submit())
+                                    .on_click(cx.listener(|view, _, _, cx| view.submit(cx))),
+                            )
+                            .child(
+                                Button::new("back-room-task-summary")
+                                    .label("返回任务")
+                                    .disabled(self.pending.is_some())
+                                    .on_click(cx.listener(|view, _, _, cx| view.show_summary(cx))),
+                            )
+                            .child(Label::new(format!("只读 · {} 分钟", self.minutes)).text_sm()),
+                    )
             })
             .when(
                 self.member == Member::Host || self.latest.is_some(),
@@ -718,60 +756,67 @@ impl Render for TaskView {
                     )
                 },
             )
-            .when(self.show_options && self.latest.is_some(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("task-history")
-                                .label("任务记录")
-                                .disabled(!self.connected)
-                                .on_click(
-                                    cx.listener(|view, _, _, cx| view.read_history(None, cx)),
-                                ),
-                        )
-                        .child(Button::new("room-checkpoint").label("联调检查点").on_click(
-                            cx.listener(|view, _, window, cx| view.open_checkpoint(window, cx)),
-                        )),
-                )
-            })
+            .when(
+                self.show_options && !self.composing && self.latest.is_some(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("task-history")
+                                    .label("任务记录")
+                                    .disabled(!self.connected)
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.read_history(None, cx)),
+                                    ),
+                            )
+                            .child(Button::new("room-checkpoint").label("联调检查点").on_click(
+                                cx.listener(|view, _, window, cx| view.open_checkpoint(window, cx)),
+                            )),
+                    )
+                },
+            )
             .when(self.show_options && self.member == Member::Host, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(Label::new("任务时限").text_sm())
-                        .children(tasks::MINUTES.into_iter().map(|minutes| {
-                            let button = Button::new(("task-minutes", minutes as usize))
-                                .label(format!("{minutes} 分钟"));
-                            let button = if minutes == self.minutes {
-                                button.primary()
-                            } else {
+                view.when(self.composing, |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(Label::new("任务时限").text_sm())
+                            .children(tasks::MINUTES.into_iter().map(|minutes| {
+                                let button = Button::new(("task-minutes", minutes as usize))
+                                    .label(format!("{minutes} 分钟"));
+                                let button = if minutes == self.minutes {
+                                    button.primary()
+                                } else {
+                                    button
+                                };
                                 button
-                            };
-                            button
-                                .disabled(self.pending.is_some())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.minutes = minutes;
-                                    cx.notify();
-                                }))
-                        })),
-                )
+                                    .disabled(self.pending.is_some())
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.minutes = minutes;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(
-                            Button::new("register-agent-start")
-                                .label("登记「开始联调」")
-                                .disabled(!self.can_register())
-                                .on_click(cx.listener(|view, _, _, cx| view.register(cx))),
-                        )
+                        .when(self.composing, |view| {
+                            view.child(
+                                Button::new("register-agent-start")
+                                    .label("登记「开始联调」")
+                                    .disabled(!self.can_register())
+                                    .on_click(cx.listener(|view, _, _, cx| view.register(cx))),
+                            )
+                        })
                         .when(self.active_plan().is_some(), |view| {
                             view.child(
                                 Button::new("copy-agent-start")
