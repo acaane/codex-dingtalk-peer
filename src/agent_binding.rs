@@ -51,12 +51,32 @@ impl Binding {
     }
 
     pub async fn ensure(directory: &Path, room_id: &str, project: &Path) -> io::Result<Self> {
+        Self::create(directory, room_id, project, None).await
+    }
+
+    pub async fn replace(&self, directory: &Path, room_id: &str) -> io::Result<Self> {
+        Self::create(
+            directory,
+            room_id,
+            Path::new(&self.project),
+            Some(&self.thread_id),
+        )
+        .await
+    }
+
+    async fn create(
+        directory: &Path,
+        room_id: &str,
+        project: &Path,
+        replacing: Option<&str>,
+    ) -> io::Result<Self> {
         let canonical = project.canonicalize()?;
         let to_store = project.to_string_lossy().into_owned();
         let mut db = open_bindings(directory).await.map_err(io::Error::other)?;
-        if let Some(saved) = Self::load_from(&mut db, room_id)
-            .await
-            .map_err(io::Error::other)?
+        if replacing.is_none()
+            && let Some(saved) = Self::load_from(&mut db, room_id)
+                .await
+                .map_err(io::Error::other)?
             && saved.matches(&canonical)
         {
             return Ok(saved);
@@ -67,11 +87,17 @@ impl Binding {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(io::Error::other)?;
-        if let Some(saved) = Self::load_from(&mut transaction, room_id)
+        let saved = Self::load_from(&mut transaction, room_id)
             .await
-            .map_err(io::Error::other)?
-            && saved.matches(&canonical)
-        {
+            .map_err(io::Error::other)?;
+        if let Some(expected) = replacing {
+            if saved
+                .as_ref()
+                .is_none_or(|saved| saved.thread_id != expected)
+            {
+                return Err(io::Error::other("当前 Agent 已变更，请重新打开联调房间"));
+            }
+        } else if let Some(saved) = saved.filter(|saved| saved.matches(&canonical)) {
             return Ok(saved);
         }
         // Reserve before calling Codex so an interrupted request can't create a second session.
@@ -150,6 +176,34 @@ impl Binding {
     }
 
     async fn write(&self, db: &mut SqliteConnection, room_id: &str) -> sqlx::Result<()> {
+        if let Some(previous) = Self::load_from(db, room_id).await?
+            && previous.thread_id != self.thread_id
+        {
+            if Path::new(&self.project)
+                .canonicalize()
+                .is_ok_and(|project| previous.matches(&project))
+            {
+                // A replacement that has not yet received a message inherits the last unread handoff.
+                let inherited = previous.handoff_source(db, room_id).await?;
+                let source = inherited.as_deref().unwrap_or(&previous.thread_id);
+                if source != self.thread_id {
+                    sqlx::query(
+                        "INSERT INTO agent_handoffs (room_id, target_thread, source_thread) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(room_id) DO UPDATE SET target_thread = excluded.target_thread,
+                            source_thread = excluded.source_thread",
+                    )
+                    .bind(room_id)
+                    .bind(&self.thread_id)
+                    .bind(source)
+                    .execute(&mut *db)
+                    .await?;
+                } else {
+                    previous.clear_handoff(db, room_id).await?;
+                }
+            } else {
+                previous.clear_handoff(db, room_id).await?;
+            }
+        }
         sqlx::query(
             "INSERT INTO agent_bindings (room_id, project, thread_id, label) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(room_id) DO UPDATE SET
@@ -161,6 +215,54 @@ impl Binding {
         .bind(&self.label)
         .execute(db)
         .await?;
+        Ok(())
+    }
+
+    pub async fn pending_handoff(
+        &self,
+        directory: &Path,
+        room_id: &str,
+    ) -> sqlx::Result<Option<String>> {
+        let mut db = storage::read_only(&directory.join("agent-bindings.sqlite3")).await?;
+        self.handoff_source(&mut db, room_id).await
+    }
+
+    async fn handoff_source(
+        &self,
+        db: &mut SqliteConnection,
+        room_id: &str,
+    ) -> sqlx::Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT source_thread FROM agent_handoffs WHERE room_id = ?1 AND target_thread = ?2",
+        )
+        .bind(room_id)
+        .bind(&self.thread_id)
+        .fetch_optional(db)
+        .await
+    }
+
+    pub async fn complete_handoff(
+        &self,
+        directory: &Path,
+        room_id: &str,
+        source: &str,
+    ) -> sqlx::Result<()> {
+        let mut db = storage::connect(&directory.join("agent-bindings.sqlite3")).await?;
+        sqlx::query("DELETE FROM agent_handoffs WHERE room_id = ?1 AND target_thread = ?2 AND source_thread = ?3")
+            .bind(room_id)
+            .bind(&self.thread_id)
+            .bind(source)
+            .execute(&mut db)
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_handoff(&self, db: &mut SqliteConnection, room_id: &str) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM agent_handoffs WHERE room_id = ?1 AND target_thread = ?2")
+            .bind(room_id)
+            .bind(&self.thread_id)
+            .execute(db)
+            .await?;
         Ok(())
     }
 }
@@ -194,6 +296,13 @@ async fn open_bindings(directory: &Path) -> sqlx::Result<SqliteConnection> {
         "CREATE TABLE IF NOT EXISTS agent_creation (
             room_id TEXT PRIMARY KEY,
             request_id BLOB NOT NULL
+        )",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS agent_handoffs (
+            room_id TEXT PRIMARY KEY, target_thread TEXT NOT NULL, source_thread TEXT NOT NULL
         )",
     )
     .execute(&mut db)

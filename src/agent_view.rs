@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{agent_binding::Binding, codex, storage};
+use crate::{agent_binding::Binding, codex, room::Member, storage};
 use gpui_kit::component::{
     ActiveTheme, Disableable,
     button::{Button, ButtonVariants},
@@ -18,6 +18,7 @@ enum ProjectAction {
 
 pub struct AgentView {
     room_id: String,
+    member: Member,
     saved: Option<Binding>,
     binding_loaded: bool,
     project: Option<PathBuf>,
@@ -27,7 +28,7 @@ pub struct AgentView {
 }
 
 impl AgentView {
-    pub fn new(room_id: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(room_id: String, member: Member, cx: &mut Context<Self>) -> Self {
         let load_id = room_id.clone();
         let load = cx.background_executor().spawn(async move {
             let directory = storage::data_directory()?;
@@ -52,6 +53,7 @@ impl AgentView {
         .detach();
         Self {
             room_id,
+            member,
             saved: None,
             binding_loaded: false,
             project: None,
@@ -117,6 +119,18 @@ impl AgentView {
             let directory = storage::data_directory()?;
             Binding::ensure(&directory, &room_id, &project).await
         });
+        self.update_binding(pending, cx);
+    }
+
+    fn replace_coordinator(&mut self, cx: &mut Context<Self>) {
+        let Some(binding) = self.saved.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.status = Some("正在新建本机主协调 Agent".into());
+        let room_id = self.room_id.clone();
+        let pending = cx
+            .background_executor()
+            .spawn(async move { binding.replace(&storage::data_directory()?, &room_id).await });
         self.update_binding(pending, cx);
     }
 
@@ -217,6 +231,20 @@ impl Render for AgentView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .when(
+                        self.member == Member::Host && self.saved.is_some(),
+                        |actions| {
+                            actions.child(
+                                Button::new("replace-coordinator")
+                                    .label("新建主协调 Agent")
+                                    .primary()
+                                    .disabled(self.busy)
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.replace_coordinator(cx)),
+                                    ),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("choose-project")
                             .label("选择工程")
@@ -231,7 +259,13 @@ impl Render for AgentView {
                             .label("选择已有会话")
                             .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.choose_project(ProjectAction::List, cx)
+                                if let Some(saved) =
+                                    view.saved.as_ref().filter(|_| view.member == Member::Host)
+                                {
+                                    view.search(PathBuf::from(&saved.project), cx);
+                                } else {
+                                    view.choose_project(ProjectAction::List, cx);
+                                }
                             })),
                     )
                     .when_some(project, |actions, project| {
@@ -266,6 +300,7 @@ impl Render for AgentView {
                     .map(|(index, candidate)| {
                         let id = candidate.id.rsplit('-').next().unwrap_or(&candidate.id);
                         div()
+                            .id(("codex-candidate", index))
                             .flex()
                             .items_center()
                             .gap_2()

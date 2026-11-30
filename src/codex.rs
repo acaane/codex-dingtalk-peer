@@ -208,19 +208,63 @@ pub struct AgentLine {
 }
 
 pub fn read_dialogue(project: &Path, thread: &str) -> io::Result<Vec<AgentLine>> {
+    let turns = read_turns(project, thread)?;
+    let mut recent: Vec<_> = dialogue_lines(&turns).rev().take(60).collect();
+    recent.reverse();
+    Ok(recent)
+}
+
+pub fn handoff_excerpt(project: &Path, thread: &str) -> io::Result<String> {
+    let turns = read_turns(project, thread)?;
+    let lines: Vec<_> = dialogue_lines(&turns).collect();
+    let tail_at = lines.len().saturating_sub(6);
+    // Include early user goals along with the latest exchanges, even in a long session.
+    let excerpt = lines[..tail_at]
+        .iter()
+        .filter(|line| line.own)
+        .take(2)
+        .chain(&lines[tail_at..])
+        .map(|line| {
+            let label = if line.own { "用户" } else { "原 Agent" };
+            let end = line.text.floor_char_boundary(2048);
+            format!("{label}：{}", &line.text[..end])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(excerpt)
+}
+
+fn read_turns(project: &Path, thread: &str) -> io::Result<Vec<Value>> {
     let mut server = AppServer::connect(project, LIST_TIMEOUT)?;
-    let response = server.call(
+    let mut response = server.call(
         "thread/read",
         json!({"threadId": thread, "includeTurns": true}),
     )?;
-    let turns = response["thread"]["turns"]
-        .as_array()
-        .ok_or_else(|| io::Error::other("本机 Codex 未返回会话记录"))?;
-    let lines = turns
+    match response["thread"]["turns"].take() {
+        Value::Array(turns) => Ok(turns),
+        _ => Err(io::Error::other("本机 Codex 未返回会话记录")),
+    }
+}
+
+fn dialogue_lines(turns: &[Value]) -> impl DoubleEndedIterator<Item = AgentLine> + '_ {
+    turns
         .iter()
-        .rev()
         .filter_map(|turn| turn["items"].as_array())
-        .flat_map(|items| items.iter().rev())
+        .filter(|items| {
+            !items.iter().any(|item| {
+                item["type"] == "userMessage"
+                    && item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            part["text"].as_str().is_some_and(|text| {
+                                text.starts_with("这是 AI 联调台的只读接单验证。")
+                            })
+                        })
+            })
+        })
+        .flatten()
         .filter_map(|item| {
             let (own, text) = match item["type"].as_str() {
                 Some("userMessage") => (
@@ -238,10 +282,6 @@ pub fn read_dialogue(project: &Path, thread: &str) -> io::Result<Vec<AgentLine>>
             };
             (!text.trim().is_empty()).then_some(AgentLine { own, text })
         })
-        .take(60);
-    let mut recent: Vec<_> = lines.collect();
-    recent.reverse();
-    Ok(recent)
 }
 
 fn run_readonly(
