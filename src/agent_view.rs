@@ -3,24 +3,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{agent_binding::Binding, codex, room::Member, storage};
+use crate::{
+    agent_binding::Binding, codex, coordinator_view::CoordinatorView, room::Member, storage,
+};
 use gpui_kit::component::{
     ActiveTheme, Disableable,
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
 enum ProjectAction {
-    Bind,
+    Bind { list_after: bool },
     List,
 }
 
-struct SessionPreview {
+struct SessionRename {
     id: String,
     title: Entity<InputState>,
-    lines: Vec<String>,
+    original: String,
+    _subscription: Subscription,
 }
 
 pub struct AgentView {
@@ -30,7 +34,8 @@ pub struct AgentView {
     binding_loaded: bool,
     project: Option<PathBuf>,
     candidates: Vec<codex::Candidate>,
-    preview: Option<SessionPreview>,
+    rename: Option<SessionRename>,
+    history: Option<(String, AnyWindowHandle)>,
     new_title: Option<Entity<InputState>>,
     status: Option<SharedString>,
     busy: bool,
@@ -38,6 +43,7 @@ pub struct AgentView {
 
 impl AgentView {
     pub fn new(room_id: String, member: Member, cx: &mut Context<Self>) -> Self {
+        cx.on_release(Self::close_history).detach();
         let load_id = room_id.clone();
         let load = cx.background_executor().spawn(async move {
             let directory = storage::data_directory()?;
@@ -67,7 +73,8 @@ impl AgentView {
             binding_loaded: false,
             project: None,
             candidates: Vec::new(),
-            preview: None,
+            rename: None,
+            history: None,
             new_title: None,
             status: None,
             busy: true,
@@ -87,7 +94,21 @@ impl AgentView {
     }
 
     pub fn choose_project_and_bind(&mut self, cx: &mut Context<Self>) {
-        self.choose_project(ProjectAction::Bind, cx);
+        self.choose_project(ProjectAction::Bind { list_after: false }, cx);
+    }
+
+    pub fn load_session_list(&mut self, cx: &mut Context<Self>) {
+        if !self.busy
+            && let Some(project) = self.list_project()
+        {
+            self.search(project, cx);
+        }
+    }
+
+    fn list_project(&self) -> Option<PathBuf> {
+        self.project
+            .clone()
+            .or_else(|| self.saved.as_ref().map(|row| PathBuf::from(&row.project)))
     }
 
     fn choose_project(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
@@ -106,7 +127,9 @@ impl AgentView {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
                             match action {
-                                ProjectAction::Bind => view.bind_project(path, cx),
+                                ProjectAction::Bind { list_after } => {
+                                    view.bind_project(path, list_after, cx)
+                                }
                                 ProjectAction::List => view.search(path, cx),
                             }
                         }
@@ -121,17 +144,16 @@ impl AgentView {
         cx.notify();
     }
 
-    fn bind_project(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+    fn bind_project(&mut self, project: PathBuf, list_after: bool, cx: &mut Context<Self>) {
         self.project = None;
         self.candidates.clear();
-        self.preview = None;
         self.status = Some("正在准备本机协调会话".into());
         let room_id = self.room_id.clone();
         let pending = cx.background_executor().spawn(async move {
             let directory = storage::data_directory()?;
             Binding::ensure(&directory, &room_id, &project).await
         });
-        self.update_binding(pending, cx);
+        self.update_binding(pending, list_after, cx);
     }
 
     fn name_coordinator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -144,9 +166,6 @@ impl AgentView {
                 .default_value(default_name)
                 .placeholder("例如：装车接口 · Java 联调")
         }));
-        self.project = None;
-        self.candidates.clear();
-        self.preview = None;
         self.status = None;
         cx.notify();
     }
@@ -168,7 +187,7 @@ impl AgentView {
                 .replace(&storage::data_directory()?, &room_id, title)
                 .await
         });
-        self.update_binding(pending, cx);
+        self.update_binding(pending, true, cx);
     }
 
     fn valid_title(
@@ -188,7 +207,6 @@ impl AgentView {
     fn search(&mut self, project: PathBuf, cx: &mut Context<Self>) {
         self.project = Some(project.clone());
         self.candidates.clear();
-        self.preview = None;
         self.busy = true;
         self.status = Some("正在查找该目录的 Codex 会话".into());
         let current = self.saved.as_ref().map(|binding| binding.thread_id.clone());
@@ -216,73 +234,57 @@ impl AgentView {
         cx.notify();
     }
 
-    fn preview_session(
+    fn start_rename(
         &mut self,
         candidate: &codex::Candidate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|row| row.id == candidate.id)
-        {
-            self.preview = None;
-            self.status = None;
-            cx.notify();
+        if self.busy || self.rename.is_some() || self.new_title.is_some() {
             return;
         }
-        let Some(project) = self.project.clone() else {
-            return;
-        };
-        self.preview = None;
-        self.busy = true;
-        self.status = Some("正在读取会话预览".into());
-        let id = candidate.id.clone();
-        let name = candidate.name.clone().unwrap_or_default();
-        let read_id = id.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { codex::dialogue_preview(&project, &read_id) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = read.await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                let (lines, status) = match result {
-                    Ok(lines) if lines.is_empty() => (vec!["暂无对话消息".into()], None),
-                    Ok(lines) => (lines, None),
-                    Err(error) => (
-                        Vec::new(),
-                        Some(format!("无法读取会话预览。{error}").into()),
-                    ),
-                };
-                view.busy = false;
-                view.status = status;
-                view.preview = Some(SessionPreview {
-                    id,
-                    title: cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .default_value(name)
-                            .placeholder("例如：装车接口 · Java 联调")
-                    }),
-                    lines,
+        let original = candidate.label();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
+        let subscription = cx.subscribe_in(&input, window, |view, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                view.finish_rename(cx);
+            }
+        });
+        self.rename = Some(SessionRename {
+            id: candidate.id.clone(),
+            title: input.clone(),
+            original,
+            _subscription: subscription,
+        });
+        self.status = None;
+        // Focus after rendering the editor and removing the popup's focus target.
+        cx.on_next_frame(window, move |view, window, cx| {
+            if view
+                .rename
+                .as_ref()
+                .is_some_and(|rename| rename.title == input)
+            {
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
                 });
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+        });
         cx.notify();
     }
 
-    fn rename_preview(&mut self, cx: &mut Context<Self>) {
-        let (Some(preview), Some(project)) = (&self.preview, &self.project) else {
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let (Some(rename), Some(project)) = (self.rename.take(), self.project.clone()) else {
             return;
         };
-        let id = preview.id.clone();
-        let project = project.clone();
-        let input = preview.title.clone();
-        let Some(title) = self.valid_title(&input, cx) else {
+        cx.notify();
+        let Some(title) = self.valid_title(&rename.title, cx) else {
             return;
         };
+        if title == rename.original {
+            return;
+        }
+        let id = rename.id;
         self.busy = true;
         self.status = None;
         let rename = cx.background_executor().spawn(async move {
@@ -320,7 +322,166 @@ impl AgentView {
         cx.notify();
     }
 
+    fn close_history(&mut self, cx: &mut App) {
+        if let Some((_, handle)) = self.history.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn open_history(&mut self, candidate: &codex::Candidate, cx: &mut Context<Self>) {
+        if let Some((id, handle)) = &self.history
+            && id == &candidate.id
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let binding = Binding {
+            project: project.to_string_lossy().into_owned(),
+            thread_id: candidate.id.clone(),
+            label: candidate.label(),
+        };
+        self.close_history(cx);
+        match CoordinatorView::open(binding, self.member, None, "会话历史", cx) {
+            Ok(handle) => self.history = Some((candidate.id.clone(), handle)),
+            Err(error) => self.status = Some(format!("无法打开会话历史。{error}").into()),
+        }
+        cx.notify();
+    }
+
+    fn session_menu(
+        &self,
+        candidate: &codex::Candidate,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let view = cx.weak_entity();
+        let candidate = candidate.clone();
+        move |menu, _, cx| {
+            let disabled = view.upgrade().is_none_or(|view| {
+                let view = view.read(cx);
+                view.busy || view.rename.is_some() || view.new_title.is_some()
+            });
+            let (rename_view, rename) = (view.clone(), candidate.clone());
+            let (history_view, history) = (view.clone(), candidate.clone());
+            let (open_view, id) = (view.clone(), candidate.id.clone());
+            menu.item(PopupMenuItem::new("重命名").disabled(disabled).on_click(
+                move |_, window, cx| {
+                    let _ =
+                        rename_view.update(cx, |view, cx| view.start_rename(&rename, window, cx));
+                },
+            ))
+            .item(
+                PopupMenuItem::new("查看历史对话")
+                    .disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = history_view.update(cx, |view, cx| view.open_history(&history, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("在 Codex 中打开")
+                    .disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        if let Err(error) = codex::open_desktop(&id) {
+                            let _ = open_view.update(cx, |view, cx| {
+                                view.status = Some(error.to_string().into());
+                                cx.notify();
+                            });
+                        }
+                    }),
+            )
+        }
+    }
+
+    fn session_row(
+        &self,
+        candidate: &codex::Candidate,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let current = self
+            .saved
+            .as_ref()
+            .is_some_and(|binding| binding.thread_id == candidate.id);
+        let locked = self.busy || self.new_title.is_some() || self.rename.is_some();
+        let title = candidate.label();
+        let id = candidate.id.rsplit('-').next().unwrap_or(&candidate.id);
+        let heading = match &self.rename {
+            Some(rename) if rename.id == candidate.id => div()
+                .id("edit-session-title")
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| view.finish_rename(cx)))
+                .child(Input::new(&rename.title).aria_label("会话名称"))
+                .into_any_element(),
+            _ => div()
+                .id("session-title")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let candidate = candidate.clone();
+                        move |view, event: &MouseDownEvent, window, cx| {
+                            if event.click_count == 2 {
+                                view.start_rename(&candidate, window, cx);
+                            }
+                        }
+                    }),
+                )
+                .child(Label::new(title).text_sm())
+                .context_menu(self.session_menu(candidate, cx))
+                .into_any_element(),
+        };
+        let bind = candidate.clone();
+        div()
+            .id(("codex-candidate", index))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(heading))
+                    .child(
+                        Button::new(("session-actions", index))
+                            .label("···")
+                            .tooltip("会话操作")
+                            .disabled(locked)
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                self.session_menu(candidate, cx),
+                            ),
+                    )
+                    .child(
+                        Button::new(("bind-codex-session", index))
+                            .label(if current {
+                                "当前绑定"
+                            } else {
+                                "绑定会话"
+                            })
+                            .disabled(current || locked)
+                            .on_click(cx.listener(move |view, _, _, cx| view.bind(&bind, cx))),
+                    ),
+            )
+            .child(
+                Label::new(match candidate.updated() {
+                    Some(time) => format!("最近活动 {time} · {id}"),
+                    None => id.to_owned(),
+                })
+                .text_xs(),
+            )
+    }
+
     fn bind(&mut self, candidate: &codex::Candidate, cx: &mut Context<Self>) {
+        if self.busy || self.rename.is_some() {
+            return;
+        }
         let Some(project) = &self.project else {
             return;
         };
@@ -339,10 +500,15 @@ impl AgentView {
                 .map_err(io::Error::other)?;
             Ok::<_, io::Error>(binding)
         });
-        self.update_binding(save, cx);
+        self.update_binding(save, true, cx);
     }
 
-    fn update_binding(&mut self, save: Task<io::Result<Binding>>, cx: &mut Context<Self>) {
+    fn update_binding(
+        &mut self,
+        save: Task<io::Result<Binding>>,
+        list_after: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         cx.spawn(async move |this, cx| {
             let result = save.await;
@@ -354,9 +520,11 @@ impl AgentView {
                         view.binding_loaded = true;
                         view.project = None;
                         view.candidates.clear();
-                        view.preview = None;
                         view.new_title = None;
                         view.status = None;
+                        if list_after {
+                            view.load_session_list(cx);
+                        }
                     }
                     Err(error) => view.status = Some(format!("绑定失败。{error}").into()),
                 }
@@ -370,8 +538,7 @@ impl AgentView {
 
 impl Render for AgentView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let project = self.project.clone();
-        let choosing = self.busy || self.new_title.is_some();
+        let choosing = self.busy || self.new_title.is_some() || self.rename.is_some();
         div()
             .id("codex-binding")
             .size_full()
@@ -410,34 +577,22 @@ impl Render for AgentView {
                             .label("选择工程")
                             .primary()
                             .disabled(choosing)
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.choose_project_and_bind(cx)),
-                            ),
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.choose_project(ProjectAction::Bind { list_after: true }, cx)
+                            })),
                     )
                     .child(
-                        Button::new("choose-existing-session")
-                            .label("选择已有会话")
+                        Button::new("session-list")
+                            .label("会话列表")
                             .disabled(choosing)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(saved) =
-                                    view.saved.as_ref().filter(|_| view.member == Member::Host)
-                                {
-                                    view.search(PathBuf::from(&saved.project), cx);
+                                if view.list_project().is_some() {
+                                    view.load_session_list(cx);
                                 } else {
                                     view.choose_project(ProjectAction::List, cx);
                                 }
                             })),
-                    )
-                    .when_some(project, |actions, project| {
-                        actions.child(
-                            Button::new("refresh-project-sessions")
-                                .label("刷新会话")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.search(project.clone(), cx)
-                                })),
-                        )
-                    }),
+                    ),
             )
             .when_some(self.new_title.as_ref(), |panel, input| {
                 panel.child(
@@ -490,128 +645,8 @@ impl Render for AgentView {
             .children(
                 self.candidates
                     .iter()
-                    .cloned()
                     .enumerate()
-                    .map(|(index, candidate)| {
-                        let id = candidate.id.rsplit('-').next().unwrap_or(&candidate.id);
-                        let current = self
-                            .saved
-                            .as_ref()
-                            .is_some_and(|row| row.thread_id == candidate.id);
-                        let title = candidate.label();
-                        let first_message = candidate.first_message().filter(|text| *text != title);
-                        let preview = self.preview.as_ref().filter(|row| row.id == candidate.id);
-                        let preview_candidate = candidate.clone();
-                        div()
-                            .id(("codex-candidate", index))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_2()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_md()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().min_w_0().child(Label::new(title).text_sm()),
-                                    )
-                                    .child(
-                                        Button::new(("preview-codex-session", index))
-                                            .label(if preview.is_some() {
-                                                "收起预览"
-                                            } else {
-                                                "预览"
-                                            })
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.preview_session(
-                                                    &preview_candidate,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("bind-codex-session", index))
-                                            .label(if current {
-                                                "当前绑定"
-                                            } else {
-                                                "绑定会话"
-                                            })
-                                            .disabled(current || self.busy)
-                                            .on_click(cx.listener({
-                                                let candidate = candidate.clone();
-                                                move |view, _, _, cx| view.bind(&candidate, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Label::new(match candidate.updated() {
-                                    Some(time) => format!("最近活动 {time} · {id}"),
-                                    None => id.to_owned(),
-                                })
-                                .text_xs(),
-                            )
-                            .when_some(first_message, |row, first| {
-                                row.child(Label::new(format!("首条消息 · {first}")).text_sm())
-                            })
-                            .when_some(preview, |row, preview| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap_2()
-                                                .child(
-                                                    div().flex_1().child(
-                                                        Input::new(&preview.title)
-                                                            .aria_label("会话名称")
-                                                            .disabled(self.busy),
-                                                    ),
-                                                )
-                                                .child(
-                                                    Button::new("rename-preview-session")
-                                                        .label("保存名称")
-                                                        .disabled(self.busy)
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.rename_preview(cx)
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("open-preview-session")
-                                                        .label("在 Codex 中打开")
-                                                        .on_click(cx.listener({
-                                                            let id = preview.id.clone();
-                                                            move |view, _, _, cx| {
-                                                                if let Err(error) =
-                                                                    codex::open_desktop(&id)
-                                                                {
-                                                                    view.status = Some(
-                                                                        error.to_string().into(),
-                                                                    );
-                                                                    cx.notify();
-                                                                }
-                                                            }
-                                                        })),
-                                                ),
-                                        )
-                                        .children(preview.lines.iter().enumerate().map(
-                                            |(index, line)| {
-                                                Label::new(line.clone())
-                                                    .id(("session-excerpt", index))
-                                                    .text_sm()
-                                            },
-                                        )),
-                                )
-                            })
-                    }),
+                    .map(|(index, candidate)| self.session_row(candidate, index, cx)),
             )
     }
 }

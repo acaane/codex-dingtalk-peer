@@ -210,24 +210,9 @@ impl RoomView {
             return;
         }
         let member = room.member;
-        let tasks = room.tasks.clone();
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("我的 Agent".into()),
-                ..Default::default()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(680.), px(580.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(420.), px(320.))),
-            ..Default::default()
-        };
-        match open_window(options, cx, |window, cx| {
-            cx.new(|cx| CoordinatorView::new(binding, member, tasks, window, cx))
-        }) {
-            Ok((handle, _)) => self.agent_window = Some(handle),
+        let tasks = (member == Member::Host).then(|| room.tasks.clone());
+        match CoordinatorView::open(binding, member, tasks, "我的 Agent", cx) {
+            Ok(handle) => self.agent_window = Some(handle),
             Err(error) => self.notice = Some(format!("无法打开 Agent 窗口。{error}").into()),
         }
         cx.notify();
@@ -857,6 +842,8 @@ impl RoomView {
                         if let Some(room) = view.active.as_mut() {
                             room.panel = Panel::Agent;
                             room.show_options = false;
+                            room.agent
+                                .update(cx, |agent, cx| agent.load_session_list(cx));
                             cx.notify();
                         }
                     })),
