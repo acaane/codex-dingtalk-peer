@@ -17,6 +17,7 @@ use crate::{
     agent_binding::Binding,
     agent_view::AgentView,
     codex,
+    coordinator_view::CoordinatorView,
     file_view::{FileView, attachment_card},
     readiness::{self, Id, Status},
     room::{self, Member, Outgoing, RoomClient, RoomConnection, RoomHost, RoomMessage, RoomUpdate},
@@ -56,6 +57,7 @@ struct ActiveRoom {
     client: RoomClient,
     agent: Entity<AgentView>,
     tasks: Entity<TaskView>,
+    coordinator: Option<Entity<CoordinatorView>>,
     files: Entity<FileView>,
     readiness: Option<readiness::Update>,
     probe: Option<LocalProbe>,
@@ -76,6 +78,7 @@ enum Panel {
     Chat,
     Agent,
     Tasks,
+    Coordinator,
 }
 
 struct LocalProbe {
@@ -87,6 +90,32 @@ struct LocalProbe {
 }
 
 impl ActiveRoom {
+    fn open_coordination(&mut self, window: &mut Window, cx: &mut Context<RoomView>) {
+        if let Some(binding) = self
+            .agent
+            .read(cx)
+            .binding()
+            .flatten()
+            .filter(|_| self.member == Member::Host)
+            .cloned()
+        {
+            if self
+                .coordinator
+                .as_ref()
+                .is_none_or(|view| !view.read(cx).matches(&binding))
+            {
+                self.coordinator = Some(
+                    cx.new(|cx| CoordinatorView::new(binding, self.tasks.clone(), window, cx)),
+                );
+            }
+            self.panel = Panel::Coordinator;
+        } else {
+            self.panel = Panel::Tasks;
+        }
+        self.show_options = false;
+        cx.notify();
+    }
+
     fn readiness_request(&mut self, cx: &App) -> Option<readiness::Request> {
         let binding = self
             .agent
@@ -116,6 +145,13 @@ impl ActiveRoom {
     }
 
     fn start_probe(&mut self, challenge: Id, cx: &mut Context<RoomView>) {
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|view| view.read(cx).waiting())
+        {
+            return;
+        }
         let Some(probe) = self.probe.as_mut().filter(|probe| !probe.started) else {
             return;
         };
@@ -308,6 +344,7 @@ impl RoomView {
             client: connection.client,
             agent,
             tasks,
+            coordinator: None,
             files,
             readiness: None,
             probe: None,
@@ -680,6 +717,7 @@ impl RoomView {
         };
         let agent = room.agent.read(cx);
         let bound = agent.binding().flatten().is_some();
+        let can_chat_with_coordinator = bound && member == Member::Host;
         let chat = room.panel == Panel::Chat;
         let ready = room.connected
             && room.readiness.is_some_and(|update| {
@@ -731,21 +769,45 @@ impl RoomView {
                     )
                 })
                 .when(
-                    chat && (task_status.is_some() || (ready && member == Member::Host)),
+                    chat && (task_status.is_some() || can_chat_with_coordinator),
                     |view| {
                         view.child(
                             Button::new("room-task-panel")
                                 .label(if task_status.is_some() {
                                     "联调任务"
                                 } else {
-                                    "发起联调"
+                                    "主协调对话"
                                 })
                                 .primary()
-                                .on_click(cx.listener(|view, _, _, cx| {
+                                .on_click(cx.listener(|view, _, window, cx| {
                                     if let Some(room) = view.active.as_mut() {
-                                        room.panel = Panel::Tasks;
-                                        room.show_options = false;
-                                        cx.notify();
+                                        room.open_coordination(window, cx);
+                                    }
+                                })),
+                        )
+                    },
+                )
+                .when(room.panel == Panel::Coordinator, |view| {
+                    view.child(
+                        Button::new("show-coordinator-tasks")
+                            .label("派单与记录")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(room) = view.active.as_mut() {
+                                    room.panel = Panel::Tasks;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .when(
+                    room.panel == Panel::Tasks && can_chat_with_coordinator,
+                    |view| {
+                        view.child(
+                            Button::new("show-coordinator-chat")
+                                .label("主协调对话")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if let Some(room) = view.active.as_mut() {
+                                        room.open_coordination(window, cx);
                                     }
                                 })),
                         )
@@ -868,6 +930,7 @@ impl RoomView {
             Panel::Chat => None,
             Panel::Agent => Some(room.agent.clone().into_any_element()),
             Panel::Tasks => Some(room.tasks.clone().into_any_element()),
+            Panel::Coordinator => room.coordinator.clone().map(IntoElement::into_any_element),
         };
         if let Some(panel) = panel {
             return div()

@@ -114,6 +114,10 @@ impl TaskView {
         self.latest.as_ref().map(|task| task.phase.label())
     }
 
+    pub fn latest(&self) -> Option<&RoomTask> {
+        self.latest.as_ref()
+    }
+
     fn read_history(&mut self, id: Option<Id>, cx: &mut Context<Self>) {
         let history = self.history.get_or_insert_with(HistoryPanel::default);
         if history.loading {

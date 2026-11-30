@@ -5,6 +5,7 @@ mod agent_start;
 mod agent_view;
 mod chat;
 mod codex;
+mod coordinator_view;
 mod file_view;
 mod readiness;
 mod room;
