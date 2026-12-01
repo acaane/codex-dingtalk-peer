@@ -343,41 +343,47 @@ impl AgentView {
         let id = candidate.id.clone();
         let label = candidate.label();
         let short_id = id.rsplit('-').next().unwrap_or(&id);
+        let session = format!("{label} · {short_id}");
         let answer = window.prompt(
             PromptLevel::Warning,
             "要永久删除这个 Codex 会话吗？",
-            Some(&format!(
-                "{label} · {short_id}\n删除后无法恢复会话和对话历史。"
-            )),
+            Some(&format!("{session}\n删除后无法恢复会话和对话历史。")),
             &[PromptButton::cancel("取消"), PromptButton::new("永久删除")],
             cx,
         );
         self.busy = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = if answer.await == Ok(1) {
-                let target = id.clone();
-                Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            let directory = storage::data_directory()?;
-                            // Another saved room may still use this session for replies or pending tasks.
-                            if Binding::is_bound(&directory, &target)
-                                .await
-                                .map_err(io::Error::other)?
-                            {
-                                return Err(io::Error::other(
-                                    "该会话仍绑定在联调房间中，请先在对应房间换绑。",
-                                ));
-                            }
-                            codex::delete_session(&project, &target)
-                        })
-                        .await,
-                )
+                let mut result = cx
+                    .background_executor()
+                    .spawn(Self::delete_candidate(project.clone(), id.clone()))
+                    .await;
+                if let Err(error) = &result
+                    && error.kind() == io::ErrorKind::WouldBlock
+                    && let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "会话正在使用",
+                            Some(&format!(
+                                "{session}\n{error}\n解除占用后，点「继续删除」永久删除这条会话。"
+                            )),
+                            &[PromptButton::cancel("取消"), PromptButton::new("继续删除")],
+                            cx,
+                        )
+                    })
+                    && answer.await == Ok(1)
+                {
+                    result = cx
+                        .background_executor()
+                        .spawn(Self::delete_candidate(project, id.clone()))
+                        .await;
+                }
+                Some(result)
             } else {
                 None
             };
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, _, cx| {
                 view.busy = false;
                 match result {
                     Some(Ok(())) => {
@@ -398,6 +404,20 @@ impl AgentView {
             });
         })
         .detach();
+    }
+
+    async fn delete_candidate(project: PathBuf, id: String) -> io::Result<()> {
+        let directory = storage::data_directory()?;
+        // Recheck saved bindings before both the first attempt and a retry.
+        if Binding::is_bound(&directory, &id)
+            .await
+            .map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "该会话仍绑定在联调房间中，请先在对应房间换绑。",
+            ));
+        }
+        codex::delete_session(&project, &id)
     }
 
     fn open_history(&mut self, candidate: &codex::Candidate, cx: &mut Context<Self>) {
