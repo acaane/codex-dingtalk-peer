@@ -303,6 +303,25 @@ pub fn delete_session(project: &Path, thread: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn delete_rejection(error: &Value) -> io::Error {
+    let code = error["code"].as_i64();
+    let message = error["message"].as_str().unwrap_or("");
+    let detail = if code == Some(-32601) {
+        "当前 Codex 版本没有提供删除会话接口。".into()
+    } else if message.contains("already has an active writer") {
+        "该会话正被另一个 Codex 实例占用。关闭使用此会话的 Codex 窗口后再试。".into()
+    } else if message.contains("(os error 32)") {
+        "对话文件正被其他程序占用。关闭使用该文件的程序后再试。".into()
+    } else if message.contains("forked history still references it") {
+        "其他 Codex 会话仍引用这段对话历史，请先在 Codex 中核对相关会话。".into()
+    } else {
+        compact_text(message, 360)
+    };
+    let code = code.map_or(String::new(), |code| format!("（{code}）"));
+    let heading = format!("Codex 拒绝删除会话{code}。");
+    io::Error::other(heading + &detail)
+}
+
 pub fn coordinator_name(project: &Path) -> String {
     let project_name = project
         .file_name()
@@ -535,7 +554,10 @@ impl AppServer {
                 }
                 continue;
             }
-            if message.get("error").is_some() {
+            if let Some(error) = message.get("error") {
+                if method == "thread/delete" {
+                    return Err(delete_rejection(error));
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("本机 Codex 接口 {method} 拒绝了请求"),
