@@ -121,32 +121,76 @@ def rejected_start_from_legacy_log(attempt, log_path):
 class StdioClient:
     def __init__(self, command, cwd):
         self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, creationflags=background_flags())
+                                        stderr=subprocess.PIPE, creationflags=background_flags())
         self.messages = queue.Queue()
         self.events = []
         self.sequence = 0
+        self.last_method = None
+        self.stdout_issue = None
+        self.stderr_seen = False
+        self.stderr_hint = None
         self.reader = threading.Thread(target=self.read, daemon=True)
+        self.stderr_reader = threading.Thread(target=self.read_stderr, daemon=True)
         self.reader.start()
+        self.stderr_reader.start()
 
     def read(self):
         try:
             while True:
                 raw = self.process.stdout.readline(8 * 1024 * 1024)
-                if not raw or not raw.endswith(b'\n'):
+                if not raw:
+                    break
+                if not raw.endswith(b'\n'):
+                    self.stdout_issue = 'CLI 标准输出包含未完整读取的响应行'
                     break
                 try:
                     data = json.loads(raw)
                 except (ValueError, UnicodeError):
                     continue
                 # Discard model, tool and command content. Keep only RPC control messages.
-                if 'id' in data or data.get('method') in ('turn/started', 'turn/completed'):
+                if isinstance(data, dict) and ('id' in data or data.get('method') in ('turn/started', 'turn/completed')):
                     self.messages.put(data)
+        except OSError:
+            self.stdout_issue = '读取 CLI 标准输出失败'
         finally:
             self.messages.put(None)
 
+    def read_stderr(self):
+        # Drain stderr to keep the child running. Share only fixed diagnostic labels.
+        hints = (
+            (b'unexpected argument', '命令行参数不受支持'),
+            (b'error loading config', '配置读取失败'),
+            (b'access is denied', '访问被拒绝'),
+        )
+        recent = b''
+        with self.process.stderr as stream:
+            for raw in iter(lambda: stream.read1(4096), b''):
+                self.stderr_seen = True
+                if self.stderr_hint is None:
+                    sample = (recent + raw).lower()
+                    self.stderr_hint = next((label for pattern, label in hints if pattern in sample), None)
+                    recent = sample[-64:]
+
+    def transport_error(self, issue):
+        try:
+            exit_code = self.process.wait(timeout=.2)
+        except subprocess.TimeoutExpired:
+            outcome = 'CLI 进程仍在运行'
+        else:
+            self.stderr_reader.join(timeout=.2)
+            outcome = f'CLI 退出码 {exit_code}'
+        if self.stderr_seen:
+            outcome += '，' + (self.stderr_hint or 'CLI 有错误输出')
+        method = f'{self.last_method}：' if self.last_method else ''
+        return RpcError(f'后台接口{method}{issue}（{outcome}）。')
+
     def send(self, data):
-        self.process.stdin.write((json.dumps(data, ensure_ascii=False) + '\n').encode('utf-8'))
-        self.process.stdin.flush()
+        self.last_method = data.get('method')
+        try:
+            self.process.stdin.write((json.dumps(data, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.process.stdin.flush()
+        except OSError:
+            raise self.transport_error('写入 CLI 标准输入失败') from None
 
     def receive(self, timeout):
         try:
@@ -154,7 +198,7 @@ class StdioClient:
         except queue.Empty:
             raise TimeoutError from None
         if data is None:
-            raise RpcError('后台入口已退出。')
+            raise self.transport_error(self.stdout_issue or 'CLI 标准输出已关闭')
         if 'id' in data and data.get('method'):
             # Never auto-accept a permission request, tool call or interactive answer.
             raise RpcError('原会话要求人工确认或交互，未自动代答。')
@@ -194,6 +238,7 @@ class StdioClient:
                 self.process.wait(timeout=5)
         self.process.stdout.close()
         self.reader.join(timeout=2)
+        self.stderr_reader.join(timeout=2)
 
 
 def public_turn_metadata(turn):

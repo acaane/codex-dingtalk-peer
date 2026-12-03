@@ -2,6 +2,7 @@ import json
 import datetime
 from pathlib import Path
 import queue
+import sys
 import tempfile
 import time
 import types
@@ -60,6 +61,28 @@ class DetectionTests(unittest.TestCase):
         rpc=object.__new__(consumer.StdioClient);rpc.messages=queue.Queue()
         rpc.messages.put(dict(id=5,method='item/commandExecution/requestApproval',params={}))
         with self.assertRaises(consumer.RpcError):rpc.receive(1)
+
+    def test_cli_exit_reports_method_exit_code_and_safe_hint(self):
+        command = [sys.executable, '-c', (
+            "import sys; sys.stdin.readline(); "
+            "sys.stderr.write('error: unexpected argument example-sensitive-value'); sys.exit(7)"
+        )]
+        client = consumer.StdioClient(command, Path.cwd())
+        self.addCleanup(client.close)
+        with self.assertRaises(consumer.RpcError) as failure:
+            client.call('initialize', {}, timeout=5)
+        reason = str(failure.exception)
+        self.assertIn('initialize', reason)
+        self.assertIn('CLI 退出码 7', reason)
+        self.assertIn('命令行参数不受支持', reason)
+        self.assertNotIn('example-sensitive-value', reason)
+
+    def test_stdout_closure_distinguishes_a_running_cli(self):
+        command = [sys.executable, '-c', 'import os, sys; os.close(1); sys.stdin.read()']
+        client = consumer.StdioClient(command, Path.cwd())
+        self.addCleanup(client.close)
+        with self.assertRaisesRegex(consumer.RpcError, '标准输出已关闭.*进程仍在运行'):
+            client.receive(5)
 
 
 class FakeClient:
