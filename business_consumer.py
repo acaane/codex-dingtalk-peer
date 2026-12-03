@@ -752,7 +752,8 @@ class Consumer:
                 self.authorized_native_queue()
                 if not self.authorized_jobs():
                     raise RpcError('委派有效期或绑定已变化，未恢复原会话。')
-                resumed=self.client.call('thread/resume',dict(threadId=self.thread),timeout=60)
+                # The previous turn was checked separately. Resume only needs the thread metadata.
+                resumed=self.client.call('thread/resume',dict(threadId=self.thread,excludeTurns=True),timeout=60)
                 if resumed.get('thread',{}).get('id')!=self.thread:
                     raise RpcError('后台返回的会话与原绑定不符。')
                 self.resumed = True

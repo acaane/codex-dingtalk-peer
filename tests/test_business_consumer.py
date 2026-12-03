@@ -258,7 +258,7 @@ class ConsumerTests(unittest.TestCase):
         fake=FakeClient();state,calls=self.run_consumer(fake)
         starts=[p for m,p in calls if m=='thread/queue/start']
         self.assertEqual(starts,[dict(threadId=THREAD,queuedSubmissionId=MESSAGE)])
-        self.assertEqual([p for m,p in calls if m=='thread/resume'],[dict(threadId=THREAD)])
+        self.assertEqual([p for m,p in calls if m=='thread/resume'],[dict(threadId=THREAD,excludeTurns=True)])
         self.assertFalse(any(m in ('turn/start','thread/start','thread/queue/add') for m,_ in calls))
         self.assertEqual(state['state'],'idle');self.assertTrue(fake.closed)
 
